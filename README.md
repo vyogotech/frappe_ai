@@ -10,7 +10,9 @@
 - Streamed responses relayed through `frappe.realtime` (no separate SSE proxy in the browser)
 - Per-user conversation history persisted as `AI Chat Session` / `AI Chat Message` doctypes
 - Page-context forwarding: the agent sees the user's current route / doctype / docname for grounded answers
+- Per-turn model selection and uploaded file attachment forwarding (`start_stream(model=..., attachments=...)`)
 - Authentication via the user's existing `sid` cookie — no extra OAuth client to provision
+- Headless React / Google A2UI frontend support: clients such as `frappe-react-ui` connect directly to `frappe_ai.api.chat.*` + `frappe.realtime` and render the agent's framework-agnostic JSON blocks natively in React/shadcn without loading the Vue desk sidebar
 - Multi-site aware: every request to the agent names the site it came from, so one agent can serve many sites on a shared bench
 - Writes need the user's say: a create, update or delete the assistant wants to make shows an Allow / Deny card, and runs only on a one-time token this app mints and the MCP server redeems. An administrator can auto-approve creates and updates, auto-approve everything, or make the assistant read-only
 
@@ -52,6 +54,20 @@ Click the AI button in the navbar (or press your configured shortcut) and type a
 - "Show me all open projects"
 - "What are the top customers by revenue?"
 - "List pending sales orders"
+
+## Chat API
+
+The Python relay and metadata endpoints are whitelisted for both the built-in Vue Desk sidebar and external Frappe frontends (such as `frappe-react-ui`):
+
+| Endpoint | Purpose |
+| --- | --- |
+| `frappe_ai.api.get_settings` | Returns sidebar availability, branding, width, and shortcut settings |
+| `frappe_ai.api.chat.get_models` | Lists models discovered by the agent alongside `default` and the caller's `current` pick |
+| `frappe_ai.api.chat.set_model(model)` | Persists the caller's preferred model after validating it against `get_models` |
+| `frappe_ai.api.chat.start_stream(message, session_id?, page_context?, confirmation?, model?, attachments?)` | Enqueues the background relay (`queue=long`); streams chunks on `frappe_ai:chunk:<session_id>` |
+| `frappe_ai.api.chat.cancel_stream(session_id)` | Signals an in-flight relay worker to stop cleanly |
+| `frappe_ai.api.chat.list_sessions(limit=30)` | Returns the caller's recent conversations (`{"sessions": [{id, title, updated}]}`) |
+| `frappe_ai.api.chat.get_recent_messages(limit=50, session_id?)` | Loads message history (including persisted structured `blocks`) for the latest or chosen session |
 
 ## Configuration
 

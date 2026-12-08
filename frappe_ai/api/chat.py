@@ -419,12 +419,56 @@ def _max_auto_approved_writes() -> int:
 	return value if value >= 0 else _MAX_AUTO_APPROVED_WRITES
 
 
+def _sanitize_model(raw) -> str | None:
+	"""Accept an optional model identifier string, capped to prevent oversized payloads."""
+	if not isinstance(raw, str):
+		return None
+	cleaned = raw.strip()
+	if not cleaned:
+		return None
+	return cleaned[:200]
+
+
+def _sanitize_attachments(raw) -> list[dict]:
+	"""Accept a list (or JSON string) of attachment references with safe URLs and bounded size."""
+	if isinstance(raw, str):
+		try:
+			raw = json.loads(raw)
+		except (json.JSONDecodeError, ValueError):
+			return []
+	if not isinstance(raw, list):
+		return []
+	out: list[dict] = []
+	for item in raw[:10]:
+		if not isinstance(item, dict):
+			continue
+		name = item.get("name")
+		if not isinstance(name, str) or not name.strip():
+			continue
+		entry: dict = {"name": name.strip()[:255]}
+		file_url = item.get("file_url") or item.get("fileUrl")
+		if isinstance(file_url, str):
+			url = file_url.strip()[:512]
+			if url.startswith("/") or url.startswith(("http://", "https://")):
+				entry["file_url"] = url
+		mime = item.get("mime_type") or item.get("mimeType")
+		if isinstance(mime, str) and mime.strip():
+			entry["mime_type"] = mime.strip()[:128]
+		size = item.get("size")
+		if isinstance(size, int) and not isinstance(size, bool) and size >= 0:
+			entry["size"] = size
+		out.append(entry)
+	return out
+
+
 @frappe.whitelist()
 def start_stream(
 	message: str | None = None,
 	session_id: str | None = None,
 	page_context=None,
 	confirmation=None,
+	model: str | None = None,
+	attachments=None,
 ) -> dict:
 	"""Enqueue an agent SSE relay in the background and return the session_id immediately.
 
@@ -439,6 +483,13 @@ def start_stream(
 	`confirmation` (instead of `message`) is the `{tool, arguments}` of a write
 	the user just allowed on a confirmation card. The token for it is minted
 	here, as the user, and the agent runs that one call before the model speaks.
+
+	`model` (optional) requests a specific model ID for this turn (validated by the
+	agent against its discovered catalog; falls back to the user's saved default or
+	the agent's default if unavailable).
+
+	`attachments` (optional) is a list (or JSON string) of up to 10 uploaded file
+	references (`{name, file_url?, mime_type?, size?}`) forwarded to the agent.
 	"""
 	confirmation = confirm.parse_confirmation(confirmation)
 	if confirmation is None:
@@ -480,22 +531,32 @@ def start_stream(
 
 	timeout_seconds = int(settings.timeout or 30)
 
-	frappe.enqueue(
-		"frappe_ai.api.chat._stream_to_agent",
-		queue="long",
+	enqueue_kwargs: dict = {
+		"queue": "long",
 		# Worker timeout covers the longest chain of auto-approved writes, each a
 		# full agent turn bounded by the read timeout, plus room to emit the error event.
-		timeout=timeout_seconds * (1 + _max_auto_approved_writes()) + 30,
+		"timeout": timeout_seconds * (1 + _max_auto_approved_writes()) + 30,
 		# Enqueue after the HTTP transaction commits so the worker sees all side effects.
-		enqueue_after_commit=True,
-		message=message,
-		session_id=session_id,
-		user=user,
-		sid=frappe.session.sid,
-		agent_url=agent_url,
-		timeout_seconds=timeout_seconds,
-		page_context=_sanitize_page_context(page_context),
-		confirmation=confirmation,
+		"enqueue_after_commit": True,
+		"message": message,
+		"session_id": session_id,
+		"user": user,
+		"sid": frappe.session.sid,
+		"agent_url": agent_url,
+		"timeout_seconds": timeout_seconds,
+		"page_context": _sanitize_page_context(page_context),
+		"confirmation": confirmation,
+	}
+	clean_model = _sanitize_model(model)
+	if clean_model:
+		enqueue_kwargs["model"] = clean_model
+	clean_attachments = _sanitize_attachments(attachments)
+	if clean_attachments:
+		enqueue_kwargs["attachments"] = clean_attachments
+
+	frappe.enqueue(
+		"frappe_ai.api.chat._stream_to_agent",
+		**enqueue_kwargs,
 	)
 
 	return {"session_id": session_id}
@@ -532,6 +593,8 @@ def _stream_to_agent(
 	timeout_seconds: int = 30,
 	page_context: dict | None = None,
 	confirmation: dict | None = None,
+	model: str | None = None,
+	attachments: list[dict] | None = None,
 ) -> None:
 	"""Background worker: relay agent SSE chunks to the browser via frappe.realtime.
 
@@ -548,11 +611,11 @@ def _stream_to_agent(
 	# The site's own date, in its time zone: a model has no other way to know what "this month"
 	# or "overdue" means, and the agent's server can be a day away.
 	context: dict = {"user_id": user, "today": frappe.utils.nowdate()}
-	# the user's saved pick, never the browser's say-so. Not checked against the agent's list here: a
-	# background job has no session of the user's to ask with, and the agent checks it itself.
-	model = frappe.defaults.get_user_default(_MODEL_KEY, user)
-	if isinstance(model, str) and model.strip():
-		context["model"] = model.strip()
+	# Explicit per-turn model override (e.g. from React/A2UI clients) falls back to the user's
+	# saved pick; the agent itself checks every model ID against its discovered catalog.
+	chosen_model = _sanitize_model(model) or frappe.defaults.get_user_default(_MODEL_KEY, user)
+	if isinstance(chosen_model, str) and chosen_model.strip():
+		context["model"] = chosen_model.strip()
 	if page_context:
 		# Merge the sanitised page context (route/doctype/docname/currency) into
 		# the agent's request context. build_system_prompt() reads these keys.
@@ -583,6 +646,7 @@ def _stream_to_agent(
 		event_name=event_name,
 		logger=logger,
 		stream_start=stream_start,
+		attachments=attachments,
 	)
 
 	hops = 0
@@ -642,6 +706,7 @@ class _Relay:
 		event_name: str,
 		logger,
 		stream_start: float,
+		attachments: list[dict] | None = None,
 	) -> None:
 		self.session_id = session_id
 		self.user = user
@@ -652,6 +717,7 @@ class _Relay:
 		self.event_name = event_name
 		self.logger = logger
 		self.stream_start = stream_start
+		self.attachments = attachments or []
 		self.done_received = False
 		self.done_source = "fallback"  # "agent" when the agent emitted the done chunk
 		self.chunk_count = 0
@@ -674,6 +740,8 @@ class _Relay:
 			"session_id": self.session_id,
 			"context": self.context,
 		}
+		if self.attachments:
+			payload["attachments"] = self.attachments
 		headers = {
 			"Content-Type": "application/json",
 			"Accept": "text/event-stream",

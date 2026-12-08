@@ -82,8 +82,13 @@ The user's `sid` cookie is forwarded straight to the agent (`requests.post(..., 
 
 | Module | Function | Whitelisted | Notes |
 | --- | --- | --- | --- |
-| `frappe_ai.api.chat` | `start_stream(message, session_id, page_context)` | yes | Enqueues `_stream_to_agent` and returns `{session_id}` |
-| `frappe_ai.api.chat` | `get_recent_messages(limit=50)` | yes | Hydrates sidebar from `AI Chat Session` / `AI Chat Message` |
+| `frappe_ai.api` | `get_settings()` | yes | Returns availability, branding, sidebar width, and keyboard shortcut |
+| `frappe_ai.api.chat` | `start_stream(message, session_id, page_context, confirmation, model, attachments)` | yes | Enqueues `_stream_to_agent` (sanitising `page_context`, `model`, and up to 10 `attachments`) and returns `{session_id}` |
+| `frappe_ai.api.chat` | `cancel_stream(session_id)` | yes | Sets a short-lived cache flag so the relay worker stops mid-stream |
+| `frappe_ai.api.chat` | `get_models()` | yes | Proxies `<agent_url>/api/v1/models` and includes the caller's saved `current` model |
+| `frappe_ai.api.chat` | `set_model(model)` | yes | Validates and persists the caller's preferred model in `frappe.defaults` |
+| `frappe_ai.api.chat` | `list_sessions(limit=30)` | yes | Lists the caller's `AI Chat Session` history (`{"sessions": [...]}`) |
+| `frappe_ai.api.chat` | `get_recent_messages(limit=50, session_id=None)` | yes | Hydrates chat history (including saved structured `blocks`) for the latest or selected session |
 | `frappe_ai.api.chat` | `_stream_to_agent(...)` | no | Background worker, called via `frappe.enqueue` only |
 | `frappe_ai.api.health` | `test_connection()` | yes | Settings page health check; hits `<agent_url>/health` |
 
